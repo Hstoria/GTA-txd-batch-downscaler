@@ -12,6 +12,7 @@ icon.ico
 
 *.tmp
 *.bak
+
 *.img
 *.dir
 *.txd
