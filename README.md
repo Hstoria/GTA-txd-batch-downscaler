@@ -1,4 +1,4 @@
-# TXD Batch Resizer
+# TXD Batch Downscaler
 
 Batch-downscale GTA texture dictionaries (`.txd`) from a folder or straight inside an `.img` archive. Rebuild or trim mipmaps, fix odd texture sizes, and import the results back into an archive. Comes with a desktop GUI and a command line interface.
 
