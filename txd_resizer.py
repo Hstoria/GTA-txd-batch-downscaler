@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -32,7 +32,7 @@ try:
 except ImportError:
     tk = None
 
-__version__ = "1.3.0"
+__version__ = "1.6.0"
 
 RW_STRUCT = 0x01
 RW_NATIVE = 0x15
@@ -44,7 +44,7 @@ NATIVE_HDR = struct.Struct("<I4s32s32sIIHHBBBB")
 FOURCC = {0x31545844: "dxt1", 0x33545844: "dxt3", 0x35545844: "dxt5"}
 DXT_BY_COMP = {1: "dxt1", 3: "dxt3", 5: "dxt5"}
 PIX16 = {1: "a1r5g5b5", 2: "r5g6b5", 3: "a4r4g4b4", 0xA: "x1r5g5b5"}
-BYTES_PP = {"bgra8888": 4, "bgrx8888": 4, "pal8": 1}
+BYTES_PP = {"bgra8888": 4, "bgrx8888": 4, "pal8": 1, "lum8": 1}
 
 RES = getattr(Image, "Resampling", Image)
 FILTERS = {"lanczos": RES.LANCZOS, "bicubic": RES.BICUBIC, "bilinear": RES.BILINEAR,
@@ -79,6 +79,9 @@ class Options:
     mip_floor: int = 1
     mip_gamma: bool = False
     fix_npot: bool = False
+    reference: str = ""
+    ref_unmatched: str = "resize"
+    ref_sizes: dict | None = None
 
 
 @dataclass
@@ -109,6 +112,8 @@ class Summary:
     archive_out: int = 0
     entries: int = 0
     rows: list = field(default_factory=list)
+    reasons: dict = field(default_factory=dict)
+    untouched: list = field(default_factory=list)
 
 
 @dataclass
@@ -204,6 +209,8 @@ def classify(t):
     if t.rfmt & PAL8 and t.depth == 8 and t.palette and len(t.palette) == 1024:
         return "pal8"
     pf = (t.rfmt >> 8) & 0xF
+    if t.depth == 8 and pf == 4 and not t.palette:
+        return "lum8"
     if t.depth == 32:
         return "bgrx8888" if pf == 6 else "bgra8888"
     if t.depth == 16 and pf in PIX16:
@@ -287,6 +294,9 @@ def decode_texture(t, kind):
     if kind == "pal8":
         pal = np.frombuffer(t.palette, np.uint8).reshape(256, 4)
         return pal[np.frombuffer(data, np.uint8, count=w * h).reshape(h, w)]
+    if kind == "lum8":
+        lum = np.frombuffer(data, np.uint8, count=w * h).reshape(h, w)
+        return np.dstack([lum, lum, lum, np.full_like(lum, 255)])
     v = np.frombuffer(data, "<u2", count=w * h).reshape(h, w).astype(np.int32)
     if kind == "r5g6b5":
         g = (v >> 5) & 63
@@ -486,6 +496,8 @@ def encode_level(kind, arr, pal=None, rounds=2):
         return encode_dxt(arr, kind, rounds)
     if kind == "pal8":
         return map_to_palette(arr, pal)
+    if kind == "lum8":
+        return np.rint(arr[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)).astype(np.uint8).tobytes()
     if kind in ("bgra8888", "bgrx8888"):
         out = arr[..., [2, 1, 0, 3]].copy()
         if kind == "bgrx8888":
@@ -600,8 +612,81 @@ def parse_rules(text):
     return tuple(rules)
 
 
+REF_INDEX = None
+REF_KEY = None
+
+
+def texture_dims(data):
+    dims = {}
+    if len(data) < 12 or HDR.unpack_from(data, 0)[0] != RW_DICT:
+        return dims
+    size = min(HDR.unpack_from(data, 0)[1], len(data) - 12)
+    body = data[12:12 + size]
+    try:
+        chunks = read_chunks(body, len(body))[0]
+    except (TxdError, struct.error):
+        return dims
+    for ctype, _, payload in chunks:
+        if ctype == RW_NATIVE and len(payload) >= 12 + NATIVE_HDR.size and HDR.unpack_from(payload, 0)[0] == RW_STRUCT:
+            fields = NATIVE_HDR.unpack_from(payload, 12)
+            dims[fields[2].split(b"\0")[0].decode("latin-1").lower()] = (fields[6], fields[7])
+    return dims
+
+
+def build_reference_index(path):
+    path = Path(path)
+    index = {}
+
+    def add(name, data):
+        if name.lower().endswith(".txd"):
+            dims = texture_dims(data)
+            if dims:
+                index[name.lower()] = dims
+
+    sources = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.suffix.lower() in (".txd", ".img"))
+    for source in sources:
+        if source.suffix.lower() == ".img":
+            for entry in read_img_directory(source):
+                add(entry.name, trim_txd(read_img_entry(source, entry)))
+        elif source.suffix.lower() == ".txd":
+            add(source.name, source.read_bytes())
+    if not index:
+        raise TxdError("no textures were found in the reference (use a folder of .txd files or an .img archive)")
+    return index
+
+
+def ensure_reference(path):
+    global REF_INDEX, REF_KEY
+    if not path:
+        REF_INDEX = REF_KEY = None
+        return None
+    p = Path(path)
+    if not p.exists():
+        raise TxdError(f"reference not found: {p}")
+    key = (str(p.resolve()), p.stat().st_mtime_ns)
+    if REF_INDEX is None or REF_KEY != key:
+        index = build_reference_index(p)
+        REF_INDEX, REF_KEY = index, key
+    return REF_INDEX
+
+
 def options_for(o, name):
+    eff = rules_for(o, name)
+    if eff is None or not eff.reference or REF_INDEX is None:
+        return eff
+    entry = REF_INDEX.get(name.lower())
+    if entry is None:
+        return None if eff.ref_unmatched == "keep" else eff
+    return replace(eff, ref_sizes=entry)
+
+
+def rules_for(o, name):
     lowered = name.lower()
+    if any(":" in p for p in o.skip_textures):
+        plain = tuple(p for p in o.skip_textures if ":" not in p)
+        scoped = tuple(p.split(":", 1)[1] for p in o.skip_textures
+                       if ":" in p and fnmatch.fnmatchcase(lowered, p.split(":", 1)[0]))
+        o = replace(o, skip_textures=plain + scoped)
     for pattern, kind, value in o.rules:
         if fnmatch.fnmatchcase(lowered, pattern):
             if kind == "keep":
@@ -724,8 +809,19 @@ def plan_texture(t, o):
     if not t.levels or w < 1 or h < 1 or len(t.levels[0]) < level_size(kind, w, h):
         return Plan(None, (w, h), t.nmip, "skipped", "base level data is incomplete", noop=True)
     keep_size = bool(o.skip_below) and max(w, h) < o.skip_below
-    tw, th = (w, h) if keep_size else target_size(w, h, kind, o)
-    if o.fix_npot and o.pot != "off" and not keep_size:
+    ref = o.ref_sizes.get(t.tname.lower()) if o.ref_sizes is not None and not keep_size else None
+    why = ""
+    if keep_size:
+        tw, th = w, h
+    elif ref:
+        tw, th = ref
+        if (tw > w or th > h) and not o.allow_upscale:
+            tw, th, why = w, h, "kept: the reference size is larger"
+    elif o.ref_sizes is not None and o.ref_unmatched == "keep":
+        tw, th, why = w, h, "kept: not in the reference"
+    else:
+        tw, th = target_size(w, h, kind, o)
+    if o.fix_npot and o.pot != "off" and not keep_size and not ref and not why:
         tw, th = fix_npot_size(tw, th, w, h, o)
     resized = (tw, th) != (w, h)
     full_n = mip_count(tw, th, o.mip_floor)
@@ -738,7 +834,19 @@ def plan_texture(t, o):
     else:
         n_new = 1
     noop = not resized and n_new == t.nmip
-    return Plan(kind, (tw, th), n_new, "ok", "", resized, noop)
+    note = ""
+    if not resized:
+        if why:
+            note = why
+        elif ref:
+            note = "kept: already matches the reference size"
+        elif keep_size:
+            note = f"kept: smaller than {o.skip_below} px"
+        elif min(w, h) <= o.min_size:
+            note = f"kept: already at the minimum size ({o.min_size} px)"
+        else:
+            note = "kept: already at or below the target size"
+    return Plan(kind, (tw, th), n_new, "ok", note, resized, noop)
 
 
 def convert_texture(t, o):
@@ -788,7 +896,8 @@ def convert_native(payload, o):
     try:
         tex = parse_native(kids[0][2])
     except (TxdError, struct.error) as e:
-        return payload, TexReport("?", "?", (0, 0), (0, 0), 0, 0, "skipped", str(e))
+        raw = kids[0][2][8:40].split(b"\0")[0].decode("latin-1") if len(kids[0][2]) >= 40 else "?"
+        return payload, TexReport(raw or "?", "?", (0, 0), (0, 0), 0, 0, "skipped", str(e))
     new, rep = convert_texture(tex, o)
     if new is None:
         return payload, rep
@@ -808,6 +917,8 @@ def convert_txd(data, o):
     kids, used = read_chunks(body, len(body))
     out, reports = [], []
     for ctype_k, ver_k, payload in kids:
+        if ABORT is not None and ABORT.is_set():
+            raise Cancelled
         if ctype_k == RW_NATIVE:
             try:
                 payload, rep = convert_native(payload, o)
@@ -823,14 +934,6 @@ def convert_txd(data, o):
     if [t.tname for t in before] != [t.tname for t in after]:
         raise TxdError("verification failed: the rebuilt dictionary does not match the original")
     return result, reports
-
-
-def find_txds(root, recursive, exclude=None):
-    if root.is_file():
-        return [root]
-    paths = root.rglob("*") if recursive else root.glob("*")
-    return sorted(p for p in paths if p.is_file() and p.suffix.lower() == ".txd"
-                  and not (exclude and exclude in p.parents))
 
 
 IMG_SECTOR = 2048
@@ -893,8 +996,34 @@ def lower_priority():
         pass
 
 
+ABORT = None
+CANCELLED = "cancelled"
+
+
+def worker_init(event, index):
+    global ABORT, REF_INDEX
+    ABORT = event
+    REF_INDEX = index
+    lower_priority()
+
+
+def abort_event():
+    global ABORT
+    if ABORT is None:
+        ABORT = multiprocessing.Event()
+    return ABORT
+
+
 def make_pool(jobs):
-    return ProcessPoolExecutor(max_workers=jobs, initializer=lower_priority)
+    return ProcessPoolExecutor(max_workers=jobs, initializer=worker_init,
+                               initargs=(abort_event(), REF_INDEX))
+
+
+def watch_cancel(cancel, abort, finished):
+    while not finished.wait(0.05):
+        if cancel.is_set():
+            abort.set()
+            return
 
 
 def find_txds(root, recursive, exclude_dir=None, skip=()):
@@ -1035,6 +1164,8 @@ def process_file(src, dst, o, inplace, backup, dry_run=False):
             tmp.write_bytes(new)
             os.replace(tmp, dst)
         return len(data), len(new), reps, None
+    except Cancelled:
+        return 0, 0, [], CANCELLED
     except Exception as e:
         if os.environ.get("TXD_DEBUG"):
             traceback.print_exc()
@@ -1047,6 +1178,8 @@ def process_img_entry(path, entry, o):
         eff = options_for(o, entry.name)
         new, reps = (raw, []) if eff is None else convert_txd(raw, eff)
         return len(raw), new, reps, None
+    except Cancelled:
+        return 0, b"", [], CANCELLED
     except Exception as e:
         if os.environ.get("TXD_DEBUG"):
             traceback.print_exc()
@@ -1063,12 +1196,17 @@ def copy_untouched(files, base, dst_root):
 def record_result(sm, log, name, bi, bo, reps, err, verbose):
     if err:
         sm.failed += 1
+        sm.untouched.append((name, "failed: " + err))
         sm.rows.append((name, "", "", "", "", "", "", "", "", "failed", err))
         log(f"[FAILED] {name}: {err}")
         return
     modified = sum(r.status == "modified" for r in reps)
     skipped = sum(r.status == "skipped" for r in reps)
     sm.ok += 1
+    if name.lower().endswith(".txd") and not modified:
+        notes = [r.note for r in reps if r.note]
+        sm.untouched.append((name, max(set(notes), key=notes.count) if notes else
+                             ("nothing processed (empty file, kept by a rule, or not in the reference)" if not reps else "nothing to change")))
     sm.changed += modified
     sm.skipped += skipped
     if name.lower().endswith(".txd"):
@@ -1077,6 +1215,9 @@ def record_result(sm, log, name, bi, bo, reps, err, verbose):
     log(f"[OK] {name}: {fmt_size(bi)} -> {fmt_size(bo)} ({percent_smaller(bi, bo)})" +
         (f" | {modified}/{len(reps)} textures modified" if reps else "") + (f", {skipped} skipped" if skipped else ""))
     for r in reps:
+        if r.old == r.new:
+            reason = r.note or "unchanged"
+            sm.reasons[reason] = sm.reasons.get(reason, 0) + 1
         sm.rows.append((name, r.name, r.fmt, r.old[0], r.old[1], r.new[0], r.new[1],
                         r.old_mips, r.new_mips, r.status, r.note))
         if r.status == "skipped":
@@ -1093,27 +1234,39 @@ def run_folder(src, base, dst_root, o, recursive, inplace, backup, jobs, progres
     files.sort(key=lambda p: p.stat().st_size, reverse=True)
     jobs = resolve_jobs(jobs, len(files))
     sm.files, sm.excluded = len(files), len(excluded)
+    if not recursive and src.is_dir():
+        nested = sum(1 for p in src.rglob("*.txd") if p.parent != src and (inplace or dst_root.resolve() not in p.parents))
+        if nested:
+            log(f"Not included: {plural(nested, '.txd file')} in subfolders. Turn on subfolders to process them.")
     log(f"Found {plural(len(files), '.txd file')}; using {plural(jobs, 'worker process', 'es')}.")
     if excluded:
         copied = not (inplace or dry_run)
         log(f"Excluded {plural(len(excluded), 'file')} by pattern" + (" (copied unchanged)." if copied else "."))
         if copied:
             copy_untouched(excluded, base, dst_root)
-    progress(0, len(files))
+    weight = {p: max(1, p.stat().st_size) for p in files}
+    total_weight, done_weight = sum(weight.values()), 0
+    progress(0, len(files), 0.0)
     done = 0
     with make_pool(jobs) as ex:
         futs = {ex.submit(process_file, p, dst_root / p.relative_to(base), o, inplace, backup, dry_run): p
                 for p in files}
-        for fu in as_completed(futs):
+        pending = set(futs)
+        while pending:
+            finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
             if cancel is not None and cancel.is_set():
-                for f in futs:
+                for f in pending:
                     f.cancel()
-            if fu.cancelled():
-                continue
-            bi, bo, reps, err = fu.result()
-            record_result(sm, log, futs[fu].name, bi, bo, reps, err, verbose)
-            done += 1
-            progress(done, len(files))
+            for fu in finished:
+                if fu.cancelled():
+                    continue
+                bi, bo, reps, err = fu.result()
+                if err == CANCELLED:
+                    continue
+                record_result(sm, log, futs[fu].name, bi, bo, reps, err, verbose)
+                done += 1
+                done_weight += weight[futs[fu]]
+                progress(done, len(files), done_weight / total_weight)
 
 
 def process_import_file(path, o, convert):
@@ -1125,6 +1278,8 @@ def process_import_file(path, o, convert):
         eff = options_for(o, Path(path).name)
         new, reps = (raw, []) if eff is None else convert_txd(raw, eff)
         return len(raw), new, reps, None
+    except Cancelled:
+        return 0, b"", [], CANCELLED
     except Exception as e:
         if os.environ.get("TXD_DEBUG"):
             traceback.print_exc()
@@ -1187,6 +1342,8 @@ def rebuild_img(src, dst_root, entries, dir_src, specs, extras, jobs, progress, 
                 data = None
                 if spec:
                     bi, data, reps, err = futs.pop(k).result()
+                    if err == CANCELLED:
+                        raise Cancelled
                     feed()
                     record_result(sm, log, e.name, bi, len(data), reps, err, verbose)
                     data = None if err else data
@@ -1319,6 +1476,8 @@ def patch_img(src, dst_root, entries, dir_src, specs, extras, jobs, progress, lo
                         f.cancel()
                     raise Cancelled
                 bi, data, reps, err = futs.pop(k).result()
+                if err == CANCELLED:
+                    raise Cancelled
                 feed()
                 name = entries[k].name if k < n else extras[k - n][0]
                 record_result(sm, log, name, bi, len(data), reps, err, verbose)
@@ -1446,10 +1605,12 @@ def run_batch(src, dst, o, recursive=False, inplace=False, backup=True, jobs=0,
               progress=None, log=None, verbose=False, cancel=None, dry_run=False,
               import_img=None, convert=True, add_new=True, compact=False):
     log = log or (lambda s: None)
-    progress = progress or (lambda d, t: None)
+    progress = progress or (lambda *a: None)
     src = Path(src)
     if not src.exists():
         raise TxdError(f"path not found: {src}")
+    if src.is_file() and not import_img and src.suffix.lower() not in (".txd", ".img"):
+        raise TxdError(f"'{src.name}' is not a .txd file or an .img archive")
     importing = bool(import_img)
     if importing:
         img = Path(import_img)
@@ -1471,21 +1632,52 @@ def run_batch(src, dst, o, recursive=False, inplace=False, backup=True, jobs=0,
         raise TxdError("the output folder must differ from the " + ("archive" if importing else "input") + " folder")
     sm = Summary(output_dir=dst_root)
     t0 = time.time()
+    if o.pot != "off" and not (o.size or o.max_size) and o.scale > 1 and o.scale != 2 ** round(math.log2(o.scale)):
+        log(f"Note: with power-of-two rounding a factor of {o.scale:g} snaps to the nearest 2^n size "
+            f"(for example 1024 px becomes {snap(1024 / o.scale, o.pot)} px). Set rounding to Off for exact sizes.")
     if dry_run:
         log("Dry run: no files will be written.")
-    if importing:
-        run_import(src, img, dst_root, o, convert, add_new, recursive, jobs, progress, log, verbose, cancel,
-                   dry_run, sm, inplace, backup, compact)
-    elif is_img:
-        run_img(src, dst_root, o, jobs, progress, log, verbose, cancel, dry_run, sm, inplace, backup, compact)
+    if o.reference:
+        log("Reading the reference sizes…")
+        index = ensure_reference(o.reference)
+        log(f"Reference: {plural(len(index), 'file')}, {plural(sum(len(v) for v in index.values()), 'texture')} indexed.")
     else:
-        run_folder(src, base, dst_root, o, recursive, inplace, backup, jobs, progress, log, verbose, cancel,
-                   dry_run, sm)
+        ensure_reference("")
+    abort, finished = abort_event(), threading.Event()
+    abort.clear()
+    watcher = None
+    if cancel is not None:
+        watcher = threading.Thread(target=watch_cancel, args=(cancel, abort, finished), daemon=True)
+        watcher.start()
+    try:
+        if importing:
+            run_import(src, img, dst_root, o, convert, add_new, recursive, jobs, progress, log, verbose, cancel,
+                       dry_run, sm, inplace, backup, compact)
+        elif is_img:
+            run_img(src, dst_root, o, jobs, progress, log, verbose, cancel, dry_run, sm, inplace, backup, compact)
+        else:
+            run_folder(src, base, dst_root, o, recursive, inplace, backup, jobs, progress, log, verbose, cancel,
+                       dry_run, sm)
+    finally:
+        finished.set()
+        if watcher:
+            watcher.join()
+        abort.clear()
     sm.seconds = time.time() - t0
     if cancel is not None and cancel.is_set():
         log("Cancelled by user.")
     log(f"Completed in {sm.seconds:.1f} s: {sm.ok} succeeded, {sm.failed} failed, "
         f"{sm.changed} textures modified, {sm.skipped} skipped.")
+    if sm.untouched:
+        log(f"Files left unchanged: {len(sm.untouched)}")
+        for name, reason in sm.untouched[:40]:
+            log(f"   {name}: {reason}")
+        if len(sm.untouched) > 40:
+            log(f"   … and {len(sm.untouched) - 40} more")
+    if sm.reasons:
+        log(f"Textures not resized: {sum(sm.reasons.values())}")
+        for reason, count in sorted(sm.reasons.items(), key=lambda kv: -kv[1]):
+            log(f"   {count} × {reason}")
     if sm.bytes_in:
         log(f"Total TXD size: {fmt_size(sm.bytes_in)} -> {fmt_size(sm.bytes_out)} "
             f"({percent_smaller(sm.bytes_in, sm.bytes_out)}).")
@@ -1550,7 +1742,13 @@ def cli(argv):
     ap.add_argument("--set-mip-filter", action="store_true",
                     help="switch the texture filter to linear mip-linear when mipmaps are present")
     ap.add_argument("--skip-files", default="", help="comma-separated file name patterns to leave untouched, e.g. 'hud.txd,fonts*.txd'")
-    ap.add_argument("--skip-textures", default="", help="comma-separated texture name patterns to leave untouched, e.g. '*plate*'")
+    ap.add_argument("--skip-textures", default="", help="comma-separated texture name patterns to leave untouched, e.g. '*plate*'; "
+                    "use 'file.txd:name' to limit a pattern to one file")
+    ap.add_argument("--match-sizes", default="", metavar="PATH",
+                    help="resize every texture to the size it has in the original files at PATH "
+                         "(a folder of .txd files, or an .img archive); other settings apply to textures not found there")
+    ap.add_argument("--unmatched", choices=("resize", "keep"), default="resize",
+                    help="with --match-sizes: what to do with files and textures that are not in the reference")
     ap.add_argument("--rules", default="",
                     help="per-file rules, first match wins, e.g. 'vehicle*.txd=2x;player.txd=keep;*=512px'")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="number of worker processes (default: automatic)")
@@ -1559,6 +1757,8 @@ def cli(argv):
     a = ap.parse_args(argv)
     if a.scale is not None and a.scale <= 0:
         ap.error("--scale must be greater than 0")
+    if a.scale is not None and a.scale <= 1 and not a.allow_upscale:
+        ap.error("--scale must be greater than 1 to shrink textures (use --allow-upscale to enlarge)")
     if a.mip_min < 1:
         ap.error("--mip-min must be at least 1")
     if a.img_info:
@@ -1580,7 +1780,8 @@ def cli(argv):
                     allow_upscale=a.allow_upscale, mipmaps=a.mipmaps, filter=a.filter, set_mip_filter=a.set_mip_filter,
                     skip_files=parse_patterns(a.skip_files), skip_textures=parse_patterns(a.skip_textures),
                     skip_below=a.skip_below, quality=a.quality, sharpen=a.sharpen, rules=parse_rules(a.rules),
-                    mip_floor=a.mip_min, mip_gamma=a.mip_gamma, fix_npot=a.fix_npot)
+                    mip_floor=a.mip_min, mip_gamma=a.mip_gamma, fix_npot=a.fix_npot,
+                    reference=a.match_sizes, ref_unmatched=a.unmatched)
         sm = run_batch(Path(a.input), Path(a.output) if a.output else None, o, a.recursive, a.inplace,
                        not a.no_backup, a.jobs, log=print, verbose=a.verbose, dry_run=a.dry_run,
                        import_img=a.import_into, convert=not a.no_convert, add_new=not a.no_add,
@@ -1621,12 +1822,13 @@ DEFAULTS = dict(
     rounding="Nearest power of two", min_size="16", resampling="Lanczos (sharpest)",
     mip="keep", mip_filter=False, skip_files="", skip_textures="", skip_below="0", rules="",
     quality="Balanced", sharpen="Off", workers="Auto", tab="Resolution", view="Activity",
-    mip_floor="1", mip_gamma=False, fix_npot=False, import_img="", import_convert=True, import_add=True, img_compact=False)
+    mip_floor="1", mip_gamma=False, fix_npot=False, import_img="", import_convert=True, import_add=True, img_compact=False,
+    reference="", ref_keep=False)
 PRESET_KEYS = ("mode", "method", "scale", "max_side", "fixed_w", "fixed_h", "rounding", "min_size",
                "resampling", "mip", "mip_filter", "skip_below", "quality", "sharpen", "mip_floor", "mip_gamma",
                "fix_npot")
-WATCH_KEYS = PRESET_KEYS + ("skip_textures", "rules")
-CHOICES = {"mode": ("2", "3", "4", "custom"), "method": (M_FACTOR, M_SIDE, M_FIXED), "mip": ("keep", "add", "remove"),
+WATCH_KEYS = PRESET_KEYS + ("skip_textures", "rules", "reference", "ref_keep")
+CHOICES = {"mode": ("2", "3", "4", "factor", "custom"), "method": (M_FACTOR, M_SIDE, M_FIXED), "mip": ("keep", "add", "remove"),
            "rounding": tuple(ROUNDING), "resampling": tuple(RESAMPLING), "quality": tuple(QUALITY_LABELS),
            "sharpen": tuple(SHARPEN_LABELS), "tab": TABS, "view": VIEWS}
 
@@ -1643,6 +1845,8 @@ BUILTIN_PRESETS = {
 }
 
 RESOLUTION_HINTS = {
+    "factor": "Divides each side by the value you enter, such as 1.5 or 5. With power-of-two rounding the result "
+              "snaps to the nearest 2ⁿ (1024 ÷ 5 becomes 256); choose Off under Size rounding for exact sizes.",
     "2": "Cuts the width and height in half. Files end up roughly 75% smaller.",
     "3": "Divides each side by 3, then rounds to a power of two. A 512 px texture becomes 128 px.",
     "4": "Divides each side by 4. A 1024 px texture becomes 256 px.",
@@ -1744,6 +1948,66 @@ def write_settings(data):
         pass
 
 
+def work_area(root, dpi):
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+        except Exception:
+            pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - int(80 * dpi)
+
+
+class Scroller(ttk.Frame if tk else object):
+    def __init__(self, parent, step, width):
+        super().__init__(parent)
+        self.width = width
+        self.canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0, yscrollincrement=step, width=width)
+        self.bar = ttk.Scrollbar(self, orient="vertical", style="Dark.Vertical.TScrollbar",
+                                 command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas)
+        self.item = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.overflow = False
+        self.inner.bind("<Configure>", self.sync)
+        self.canvas.bind("<Configure>", self.sync)
+
+    def need(self):
+        return self.inner.winfo_reqheight()
+
+    def sync(self, _=None):
+        need, width, height = self.need(), self.canvas.winfo_width(), self.canvas.winfo_height()
+        self.canvas.itemconfigure(self.item, width=width)
+        self.canvas.configure(scrollregion=(0, 0, width, need), height=need,
+                              width=max(self.width, self.inner.winfo_reqwidth()))
+        overflow = need > height + 1
+        if overflow != self.overflow:
+            self.overflow = overflow
+            if overflow:
+                self.bar.pack(side="right", fill="y", before=self.canvas)
+            else:
+                self.bar.pack_forget()
+                self.canvas.yview_moveto(0)
+
+    def wheel(self, event):
+        if not self.overflow:
+            return
+        try:
+            widget = self.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            return
+        while widget is not None and widget is not self:
+            widget = widget.master
+        if widget is None:
+            return
+        up = getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0
+        self.canvas.yview_scroll(-2 if up else 2, "units")
+
+
 def texture_format(t):
     try:
         return classify(t).upper().replace("BGRA8888", "32-bit").replace("BGRX8888", "32-bit")
@@ -1770,6 +2034,7 @@ class App:
         self.output_dir = None
         self.auto_output = ""
         self.method_shown = None
+        self.last_progress, self.last_tick = None, 0.0
         self.user_presets = {}
         self.sources, self.sources_key = {}, None
         self.textures, self.current_name = [], ""
@@ -1803,6 +2068,7 @@ class App:
         self.inplace = tk.BooleanVar(value=False)
         self.preset = tk.StringVar(value=CUSTOM_PRESET)
         self.inspect_file = tk.StringVar()
+        self.scope_file = tk.BooleanVar(value=False)
 
     def restore(self, values):
         self.loading = True
@@ -2002,8 +2268,13 @@ class App:
         right.grid(row=0, column=1, sticky="nsew")
 
         self.build_run_panel(left)
-        self.build_folders(left)
-        self.build_settings(left)
+        self.left = Scroller(left, int(24 * self.dpi), int(620 * self.dpi))
+        self.left.pack(fill="both", expand=True)
+        self.build_folders(self.left.inner)
+        self.build_settings(self.left.inner)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind_all(sequence, self.left.wheel, add="+")
+        root.bind_class("TCombobox", "<MouseWheel>", lambda e: self.left.wheel(e) or "break")
         self.build_results(right)
         self.build_views(right)
         self.toggle_inplace()
@@ -2046,19 +2317,31 @@ class App:
 
     def build_folders(self, parent):
         c = self.card(parent, "Folders")
-        box = self.field(c, "Input", "A folder of .txd files, a single .txd, or a GTA .img archive (a matching .dir file is used automatically).")
-        self.path_row(box, self.in_dir, [("Folder", self.pick_input), ("File", self.pick_img)])
-        box = self.field(c, "Output folder", "Processed files, or the rebuilt .img archive, are saved here. Your originals stay untouched unless you tick Overwrite.")
-        self.out_entry, buttons = self.path_row(box, self.out_dir, [("Browse", self.pick_output)])
-        self.out_button = buttons[0]
+        grid = ttk.Frame(c, style="Card.TFrame")
+        grid.pack(fill="x", pady=(10, 0))
+        grid.columnconfigure(1, weight=1)
+        ttk.Label(grid, text="Input", style="Field.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 14))
+        ttk.Entry(grid, textvariable=self.in_dir).grid(row=0, column=1, sticky="ew")
+        for i, (text, command) in enumerate((("Folder", self.pick_input), ("File", self.pick_img))):
+            ttk.Button(grid, text=text, style="Small.TButton", command=command, cursor="hand2").grid(
+                row=0, column=2 + i, padx=(8, 0))
+        ttk.Label(grid, text="Output", style="Field.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=(8, 0))
+        self.out_entry = ttk.Entry(grid, textvariable=self.out_dir)
+        self.out_entry.grid(row=1, column=1, sticky="ew", pady=(8, 0))
+        self.out_button = ttk.Button(grid, text="Browse", style="Small.TButton", command=self.pick_output,
+                                     cursor="hand2")
+        self.out_button.grid(row=1, column=2, columnspan=2, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self.hint(c, "Input: a folder of .txd files, one .txd, or an .img archive (its .dir file is found "
+                     "automatically). Output: where results are saved. Originals stay untouched unless "
+                     "Overwrite is ticked.", pady=(8, 0))
         row = ttk.Frame(c, style="Card.TFrame")
-        row.pack(fill="x", pady=(14, 0))
+        row.pack(fill="x", pady=(10, 0))
         checks = ttk.Frame(row, style="Card.TFrame")
         checks.pack(side="left")
         ttk.Checkbutton(checks, text="Include subfolders", variable=self.recursive).pack(anchor="w")
         ttk.Checkbutton(checks, text="Overwrite the originals (files or the .img itself)", variable=self.inplace,
                         command=self.toggle_inplace).pack(anchor="w")
-        self.backup_check = ttk.Checkbutton(checks, text="Keep a .bak backup of each original (.txd.bak / .img.bak)", variable=self.backup)
+        self.backup_check = ttk.Checkbutton(checks, text="Keep a .bak backup of each original", variable=self.backup)
         self.backup_check.pack(anchor="w", padx=(24, 0))
         ttk.Button(row, text="Restore backups", style="Small.TButton", command=self.restore_backups_ui,
                    cursor="hand2").pack(side="right", anchor="n")
@@ -2066,12 +2349,13 @@ class App:
     def build_settings(self, parent):
         c = self.card(parent)
         self.segmented(c, self.tab, [(t, t) for t in TABS], self.show_tab)
-        self.pages = ttk.Notebook(c, style="Pages.TNotebook")
+        self.pages = ttk.Frame(c, style="Card.TFrame")
         self.pages.pack(fill="x", pady=(2, 0))
+        self.pages.columnconfigure(0, weight=1)
         self.page = {}
         for name in TABS:
             frame = ttk.Frame(self.pages, style="Card.TFrame")
-            self.pages.add(frame, text=name)
+            frame.grid(row=0, column=0, sticky="nsew")
             self.page[name] = frame
         self.build_resolution(self.page["Resolution"])
         self.build_mipmaps(self.page["Mipmaps"])
@@ -2080,21 +2364,26 @@ class App:
         self.build_import(self.page["IMG"])
 
     def build_resolution(self, page):
-        self.segmented(page, self.mode, [("2×", "2"), ("3×", "3"), ("4×", "4"), ("Custom", "custom")], self.refresh)
+        self.segmented(page, self.mode, [("2×", "2"), ("3×", "3"), ("4×", "4"), ("Factor", "factor"), ("Custom", "custom")],
+                       self.refresh)
         self.res_hint = self.hint(page, pady=(10, 0))
-        holder = ttk.Frame(page, style="Card.TFrame")
-        holder.pack(fill="x")
+        holder = ttk.Frame(page, style="Card.TFrame", height=int(44 * self.dpi))
+        holder.pack(fill="x", pady=(6, 0))
+        holder.pack_propagate(False)
+        self.factor = ttk.Frame(holder, style="Card.TFrame")
+        ttk.Label(self.factor, text="Divide by", style="Field.TLabel").pack(side="left")
+        ttk.Entry(self.factor, textvariable=self.scale, width=7, justify="center").pack(side="left", padx=(8, 4))
+        ttk.Label(self.factor, text="×", style="Hint.TLabel").pack(side="left")
         self.custom = ttk.Frame(holder, style="Card.TFrame")
-        row = ttk.Frame(self.custom, style="Card.TFrame")
-        row.pack(fill="x", pady=(14, 0))
-        ttk.Label(row, text="Method", style="Field.TLabel").pack(side="left")
-        combo = ttk.Combobox(row, textvariable=self.method, values=[M_FACTOR, M_SIDE, M_FIXED],
+        ttk.Label(self.custom, text="Method", style="Field.TLabel").pack(side="left")
+        combo = ttk.Combobox(self.custom, textvariable=self.method, values=[M_FACTOR, M_SIDE, M_FIXED],
                              state="readonly", width=20)
-        combo.pack(side="right")
+        combo.pack(side="left", padx=(8, 20))
         combo.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         self.inputs = ttk.Frame(self.custom, style="Card.TFrame")
-        self.inputs.pack(fill="x", pady=(10, 0))
-        self.method_hint = self.hint(self.custom, pady=(8, 0))
+        self.inputs.pack(side="left")
+        self.example = ttk.Label(page, text="", style="Hint.TLabel")
+        self.example.pack(anchor="w", pady=(2, 0))
         self.setting(page, "Size rounding",
                      "The game engine expects power-of-two sizes. Turning rounding off keeps exact sizes but may "
                      "cause rendering glitches.",
@@ -2131,8 +2420,16 @@ class App:
                          "hud.txd, fonts*.txd, radar*.txd")
         ttk.Entry(box, textvariable=self.skip_files).pack(fill="x")
         box = self.field(page, "Skip textures",
-                         "Texture names matching these patterns are left untouched, for example: *plate*, font*")
+                         "Texture names matching these patterns are left untouched, for example: *plate*, font*. "
+                         "Write file.txd:name to limit a pattern to one file. You can also pick textures in the "
+                         "Textures view.")
         ttk.Entry(box, textvariable=self.skip_textures).pack(fill="x")
+        box = self.field(page, "Match original sizes",
+                         "Resize each texture to the size it has in the original game files, so every size matches "
+                         "exactly. Pick the original models folder or an .img (for example gta3.img).")
+        self.path_row(box, self.reference, [("Folder", self.pick_reference_dir), ("IMG", self.pick_reference_img)])
+        ttk.Checkbutton(box, text="Leave textures that are not in the original files unchanged",
+                        variable=self.ref_keep).pack(anchor="w", pady=(6, 0))
         self.setting(page, "Leave small textures alone",
                      "Textures whose longest side is below this value are not resized. Set 0 to disable.",
                      lambda f: (ttk.Entry(f, textvariable=self.skip_below, width=6, justify="center").pack(side="left"),
@@ -2248,7 +2545,7 @@ class App:
         columns = (("name", "Texture", 150, True), ("format", "Format", 70, False), ("size", "Size", 80, False),
                    ("mips", "Mips", 44, False), ("result", "Result", 120, True))
         self.tree = ttk.Treeview(wrap, columns=[c[0] for c in columns], show="headings", height=5,
-                                 selectmode="browse", style="Dark.Treeview")
+                                 selectmode="extended", style="Dark.Treeview")
         for key, title, width, stretch in columns:
             self.tree.heading(key, text=title, anchor="w")
             self.tree.column(key, width=int(width * self.dpi), anchor="w", stretch=stretch)
@@ -2257,6 +2554,13 @@ class App:
         scroll.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_preview())
+        actions = ttk.Frame(page, style="Card.TFrame")
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Keep selected unchanged", style="Small.TButton", cursor="hand2",
+                   command=lambda: self.set_kept(True)).pack(side="left")
+        ttk.Button(actions, text="Resize selected again", style="Small.TButton", cursor="hand2",
+                   command=lambda: self.set_kept(False)).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(actions, text="This file only", variable=self.scope_file).pack(side="left", padx=(14, 0))
         previews = ttk.Frame(page, style="Card.TFrame")
         previews.pack(fill="x", pady=(10, 0))
         self.box = int(150 * self.dpi)
@@ -2275,29 +2579,21 @@ class App:
 
     def fit_window(self):
         root = self.root
-        hide_custom = self.mode.get() != "custom"
-        self.custom.pack(fill="x")
-        self.build_inputs()
-        self.pages.configure(height=1)
-        root.update_idletasks()
-        tallest = 0
-        for name in TABS:
-            self.pages.select(self.page[name])
-            root.update_idletasks()
-            tallest = max(tallest, self.page[name].winfo_reqheight())
-        self.pages.configure(height=tallest + int(14 * self.dpi))
-        if hide_custom:
-            self.custom.pack_forget()
         self.show_tab()
-        root.update_idletasks()
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w = min(max(root.winfo_reqwidth(), int(1120 * self.dpi)), sw - 40)
-        h = min(root.winfo_reqheight(), sh - int(90 * self.dpi))
-        root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 3)}")
-        root.minsize(int(w * 0.9), h)
+        for _ in range(2):
+            root.update_idletasks()
+            self.left.canvas.configure(height=self.left.need())
+            root.update_idletasks()
+            x, y, aw, ah = work_area(root, self.dpi)
+            margin = int(48 * self.dpi)
+            w = min(max(root.winfo_reqwidth(), int(1120 * self.dpi)), aw - 16)
+            h = min(root.winfo_reqheight(), ah - margin)
+            root.geometry(f"{w}x{h}+{x + (aw - w) // 2}+{y + max(0, (ah - h - margin) // 3)}")
+            root.update()
+        root.minsize(min(int(w * 0.85), aw), min(h, int(560 * self.dpi)))
 
     def show_tab(self):
-        self.pages.select(self.page[self.tab.get()])
+        self.page[self.tab.get()].tkraise()
 
     def show_view(self):
         self.views.select(self.view_page[self.view.get()])
@@ -2306,17 +2602,33 @@ class App:
 
     def refresh(self):
         mode = self.mode.get()
+        self.custom.pack_forget()
+        self.factor.pack_forget()
+        text = RESOLUTION_HINTS[mode]
         if mode == "custom":
-            self.custom.pack(fill="x")
+            self.custom.pack(fill="x", pady=(6, 0))
             self.build_inputs()
-        else:
-            self.custom.pack_forget()
-        self.res_hint.configure(text=RESOLUTION_HINTS[mode])
+            text += " " + METHOD_HINTS[self.method.get()]
+        elif mode == "factor":
+            self.factor.pack(fill="x", pady=(6, 0))
+        self.res_hint.configure(text=text)
         self.mip_hint.configure(text=MIPMAP_HINTS[self.mip.get()])
+        self.update_example()
+
+    def update_example(self):
+        try:
+            o = self.options()
+        except ValueError:
+            self.example.configure(text="")
+            return
+        parts = []
+        for w, h in ((1024, 1024), (512, 256), (256, 256)):
+            tw, th = target_size(w, h, "dxt1", o)
+            parts.append(f"{w}×{h} → {tw}×{th}" if (tw, th) != (w, h) else f"{w}×{h} (kept)")
+        self.example.configure(text="Example:  " + "   ·   ".join(parts))
 
     def build_inputs(self):
         method = self.method.get()
-        self.method_hint.configure(text=METHOD_HINTS[method])
         if method == self.method_shown:
             return
         self.method_shown = method
@@ -2333,6 +2645,7 @@ class App:
     def on_change(self, *_):
         if self.loading:
             return
+        self.update_example()
         if self.preset.get() != CUSTOM_PRESET:
             self.preset.set(CUSTOM_PRESET)
             self.sync_preset_buttons()
@@ -2407,6 +2720,30 @@ class App:
         if f:
             self.set_input(f)
 
+    def pick_reference_dir(self):
+        d = filedialog.askdirectory(title="Select the folder with the original .txd files or .img archives")
+        if d:
+            self.load_reference(d)
+
+    def pick_reference_img(self):
+        f = filedialog.askopenfilename(title="Select the original IMG archive",
+                                       filetypes=[("IMG archives", "*.img"), ("All files", "*.*")])
+        if f:
+            self.load_reference(f)
+
+    def load_reference(self, path):
+        self.reference.set(path)
+        self.set_status("Reading the reference sizes…")
+
+        def work():
+            try:
+                index = ensure_reference(path)
+                self.events.put(("ref", len(index), sum(len(v) for v in index.values()), None))
+            except Exception as e:
+                self.events.put(("ref", 0, 0, f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def pick_import(self):
         f = filedialog.askopenfilename(title="Select the IMG archive to import into",
                                        filetypes=[("IMG archives", "*.img"), ("All files", "*.*")])
@@ -2480,11 +2817,37 @@ class App:
         if eff is None:
             return "kept (rule)"
         plan = plan_texture(t, eff)
+        if plan.state == "excluded":
+            return "kept (skip list)"
         if plan.kind is None:
-            return "unchanged" if plan.state == "excluded" else "skipped"
+            return "skipped"
         if plan.noop:
             return "unchanged"
         return f"{plan.size[0]}×{plan.size[1]}, {plan.mips} mip" + ("" if plan.mips == 1 else "s")
+
+    def set_kept(self, keep):
+        selection = self.tree.selection()
+        if not selection:
+            self.inspect_info.configure(text="Select one or more textures first.")
+            return
+        scope = f"{self.current_name.lower()}:" if self.scope_file.get() else ""
+        patterns = list(parse_patterns(self.skip_textures.get()))
+        names = [self.textures[int(i)].tname.lower() for i in selection]
+        for name in names:
+            key = scope + re.sub(r"([*?\[])", r"[\1]", name)
+            if keep and key not in patterns:
+                patterns.append(key)
+            elif not keep:
+                patterns = [p for p in patterns if p != key]
+        self.skip_textures.set(", ".join(patterns))
+        if keep:
+            self.inspect_info.configure(text=f"{plural(len(names), 'texture')} will be kept unchanged. "
+                                             "They are listed under Filters → Skip textures.")
+            return
+        left = sorted({p for p in patterns if any(
+            fnmatch.fnmatchcase(f"{self.current_name.lower()}:{n}" if ":" in p else n, p) for n in names)})
+        self.inspect_info.configure(text=(f"Still kept by: {', '.join(left)}. Edit them under Filters → Skip textures."
+                                          if left else f"{plural(len(names), 'texture')} will be resized again."))
 
     def clear_previews(self):
         self.preview_imgs = []
@@ -2557,7 +2920,7 @@ class App:
                 tag = "ok"
             elif text.startswith("[FAILED]"):
                 tag = "fail"
-            elif "skipped '" in text or text.startswith(("Cancelled", "Excluded")):
+            elif "skipped '" in text or text.startswith(("Cancelled", "Excluded", "Files left unchanged", "Textures not resized", "Not included")):
                 tag = "warn"
             elif text.startswith("      "):
                 tag = "dim"
@@ -2605,13 +2968,16 @@ class App:
                     quality=QUALITY_LABELS[self.quality.get()], sharpen=SHARPEN_LABELS[self.sharpen.get()],
                     skip_files=parse_patterns(self.skip_files.get()),
                     skip_textures=parse_patterns(self.skip_textures.get()),
-                    mip_gamma=self.mip_gamma.get(), fix_npot=self.fix_npot.get())
+                    mip_gamma=self.mip_gamma.get(), fix_npot=self.fix_npot.get(),
+                    reference=self.reference.get().strip(), ref_unmatched="keep" if self.ref_keep.get() else "resize")
         o.rules = parse_rules(self.rules.get())
         try:
             o.min_size = int(self.min_size.get())
             o.mip_floor = int(self.mip_floor.get() or 1)
             o.skip_below = int(self.skip_below.get() or 0)
-            if mode != "custom":
+            if mode == "factor":
+                o.scale = float(self.scale.get().replace(",", "."))
+            elif mode != "custom":
                 o.scale = float(mode)
             elif method == M_FACTOR:
                 o.scale = float(self.scale.get().replace(",", "."))
@@ -2661,12 +3027,13 @@ class App:
         self.save_settings()
         self.cancel.clear()
         self.started = time.time()
+        self.last_progress = None
         self.running, self.dry = True, dry
         self.open_btn.pack_forget()
         for button in (self.start_btn, self.dry_btn):
             button.configure(state="disabled")
         self.export_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self.stop_btn.configure(state="normal", text="Stop")
         self.bar.configure(value=0)
         self.set_status("Analysing…" if dry else "Starting…")
         for key in ("files", "textures", "saved"):
@@ -2681,14 +3048,17 @@ class App:
         threading.Thread(target=self.worker, args=args, daemon=True).start()
 
     def stop(self):
+        if not self.running or self.cancel.is_set():
+            return
         self.cancel.set()
-        self.stop_btn.configure(state="disabled")
-        self.set_status("Stopping after the files in progress…", WARN_COLOR)
+        self.stop_btn.configure(state="disabled", text="Stopping…")
+        self.set_status("Stopping…", WARN_COLOR)
+        self.log("Stop requested.", "dim")
 
     def worker(self, src, dst, o, recursive, inplace, backup, jobs, verbose, dry, imp, convert, add, compact):
         try:
             sm = run_batch(src, dst, o, recursive, inplace, backup, jobs,
-                           progress=lambda d, t: self.events.put(("progress", d, t)),
+                           progress=lambda d, t, f=None: self.events.put(("progress", d, t, f)),
                            log=lambda m: self.events.put(("log", m)), verbose=verbose, cancel=self.cancel,
                            dry_run=dry, import_img=imp, convert=convert, add_new=add, compact=compact)
             self.events.put(("done", sm, None))
@@ -2700,7 +3070,7 @@ class App:
         self.running = False
         for button in (self.start_btn, self.dry_btn):
             button.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
+        self.stop_btn.configure(state="disabled", text="Stop")
         if err:
             self.set_status("Failed", ERR_COLOR)
             messagebox.showerror("Processing failed", err)
@@ -2730,13 +3100,19 @@ class App:
         except OSError as e:
             messagebox.showerror("Cannot open folder", str(e))
 
-    def eta(self, done, total):
-        elapsed = time.time() - self.started
-        if done < 1 or done >= total or elapsed < 3:
-            return ""
-        remaining = elapsed / done * (total - done)
-        return f" · about {int(remaining // 60)} min {int(remaining % 60):02d} s left" if remaining >= 60 \
-            else f" · about {int(remaining) + 1} s left"
+    def render_progress(self):
+        done, total, frac = self.last_progress
+        if self.cancel.is_set():
+            self.set_status("Stopping…", WARN_COLOR)
+            return
+        elapsed = int(time.time() - self.started)
+        text = (f"{'Analysing' if self.dry else 'Processing'} file {min(done + 1, total)} of {total}"
+                f" · {int(frac * 100)}% · {elapsed // 60}:{elapsed % 60:02d} elapsed")
+        if 0.02 <= frac < 1 and elapsed >= 3:
+            remaining = elapsed / frac * (1 - frac)
+            text += (f" · about {int(remaining // 60)} min {int(remaining % 60):02d} s left" if remaining >= 60
+                     else f" · about {int(remaining) + 1} s left")
+        self.set_status(text + "…")
 
     def poll(self):
         try:
@@ -2745,14 +3121,26 @@ class App:
                 if kind == "log":
                     self.log(a[0])
                 elif kind == "progress":
-                    self.bar.configure(maximum=max(1, a[1]), value=a[0])
-                    self.stat_value["files"].configure(text=f"{a[0]} / {a[1]}")
-                    self.set_status(f"{'Analysing' if self.dry else 'Processing'} file "
-                                    f"{min(a[0] + 1, a[1])} of {a[1]}{self.eta(a[0], a[1])}…")
+                    done, total, frac = a
+                    frac = done / max(1, total) if frac is None else frac
+                    self.last_progress = (done, total, frac)
+                    self.bar.configure(maximum=1000, value=frac * 1000)
+                    self.stat_value["files"].configure(text=f"{done} / {total}")
+                    self.render_progress()
+                elif kind == "ref":
+                    files, textures, err = a
+                    if err:
+                        self.set_status(f"Reference: {err}", WARN_COLOR)
+                    else:
+                        self.set_status(f"Reference loaded: {plural(files, 'file')}, {plural(textures, 'texture')}.")
+                        self.update_inspector()
                 else:
                     self.finish(*a)
         except queue.Empty:
             pass
+        if self.running and self.last_progress and time.time() - self.last_tick >= 0.5:
+            self.last_tick = time.time()
+            self.render_progress()
         self.root.after(100, self.poll)
 
     def on_close(self):

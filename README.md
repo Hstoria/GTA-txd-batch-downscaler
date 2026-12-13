@@ -18,16 +18,18 @@ Batch-downscale GTA texture dictionaries (`.txd`) from a folder or straight insi
 - [Build the executable](#build-the-executable)
 - [Troubleshooting](#troubleshooting)
 - [Known limitations](#known-limitations)
+- [Changelog](#changelog)
 - [Contributing](#contributing)
 - [License and disclaimer](#license-and-disclaimer)
 
 ## Features
 
 **Resizing**
-- Divide by 2×, 3×, 4× or any factor, limit the longest side, or set a fixed size.
+- Divide by 2×, 3×, 4× or any factor you type (1.5, 5, …), limit the longest side, or set a fixed size.
 - Power-of-two rounding (nearest, down, up or off) and a minimum texture size.
 - Optional fix for textures whose sides are not powers of two.
 - Textures are never enlarged unless you explicitly allow it.
+- Match original sizes: resize every texture to the size it has in the original game files (a folder or an `.img`), so all sizes match exactly.
 
 **Mipmaps**
 - Keep, generate (full chain) or remove mipmaps.
@@ -43,7 +45,7 @@ Batch-downscale GTA texture dictionaries (`.txd`) from a folder or straight insi
 
 **Batch work**
 - Folders (optionally with subfolders), single `.txd` files, and `.img` archives.
-- Per-file rules (`vehicle*.txd=2x; player.txd=keep; *=512px`), skip patterns for files and textures, and a "leave small textures alone" threshold.
+- Per-file rules (`vehicle*.txd=2x; player.txd=keep; *=512px`), skip patterns for files and textures (optionally limited to one file with `file.txd:texture`), and a "leave small textures alone" threshold.
 - Dry run that reports the result without writing anything.
 - Multi-process, with the worker count chosen automatically. Workers run at reduced priority so the PC stays responsive.
 - CSV report of every texture, and `.bak` backups with a one-click restore.
@@ -55,6 +57,9 @@ Batch-downscale GTA texture dictionaries (`.txd`) from a folder or straight insi
 
 **GUI**
 - Presets (built-in and your own), settings that persist between runs, keyboard shortcuts, and a texture inspector with a before/after preview of the real result.
+- Select textures in the inspector and keep them unchanged with one click.
+- A Stop button that reacts within a second, a progress bar based on data size, and a settings panel that scrolls on small screens.
+- After every run the log lists the files that were left unchanged and why.
 
 ## Supported formats
 
@@ -64,7 +69,7 @@ Batch-downscale GTA texture dictionaries (`.txd`) from a folder or straight insi
 | DXT1, DXT3, DXT5 | 4-bit palettes |
 | 32-bit (with or without alpha) | Cube maps |
 | 16-bit 5-6-5, 1-5-5-5 and 4-4-4-4 | |
-| 8-bit palettised | |
+| 8-bit palettised and 8-bit greyscale | |
 
 A texture that is not supported is left unchanged. The rest of the file is still processed.
 
@@ -82,7 +87,7 @@ You need **Python 3.10 or newer** (developed and tested on 3.13). The GUI uses t
 
 1. **Get the code.**
    ```bash
-   git clone https://github.com/Hstoria/GTA-txd-batch-resizer.git
+   git clone https://github.com/<your-username>/txd-batch-resizer.git
    cd txd-batch-resizer
    ```
    Or download the repository as a ZIP and extract it.
@@ -114,7 +119,7 @@ Start the program without arguments, or double-click the executable. You can als
 
 1. **Choose the input.** Click **Folder** for a folder of `.txd` files, or **File** for an `.img` archive or a single `.txd`. The output folder is filled in automatically as `<input>_resized`.
 2. **Pick the settings** in the tabs below the folders:
-   - **Resolution:** 2×, 3×, 4× or Custom (divide by a factor, limit the longest side, or fixed size). Also the size rounding mode and the minimum size.
+   - **Resolution:** 2×, 3×, 4×, Factor (type any value, such as 1.5 or 5) or Custom (divide by a factor, limit the longest side, or fixed size). Also the size rounding mode and the minimum size.
    - **Mipmaps:** keep, generate or remove; trilinear flag; smallest mip level; gamma-correct generation.
    - **Filters:** per-file rules, skip files, skip textures, and the small-texture threshold.
    - **Advanced:** resampling filter, sharpening, compression quality, parallel workers, and the fix for non-power-of-two sizes.
@@ -156,6 +161,7 @@ python txd_resizer.py INPUT [options]
 | Overwrite in place (keeps `.bak`) | `python txd_resizer.py "C:\models\txd" --inplace -s 2` |
 | Restore the backups | `python txd_resizer.py "C:\models\txd" --restore` |
 | Skip files and textures | `python txd_resizer.py "C:\models\txd" -s 2 --skip-files "hud.txd,fonts*.txd" --skip-textures "*plate*"` |
+| Match the sizes of the original game files | `python txd_resizer.py "C:\mod\txd" --match-sizes "C:\GTA San Andreas\models\gta3.img"` |
 | Different settings per file | `python txd_resizer.py "C:\models\txd" --rules "vehicle*.txd=2x;player.txd=keep;*=512px"` |
 
 By default the output goes to `<input>_resized`. Use `-o FOLDER` to choose another folder. The exit code is `0` on success, `1` if any file failed and `2` for invalid arguments or input.
@@ -222,7 +228,9 @@ Prints the format, the number of entries, whether the directory order matches th
 
 Example: `vehicle*.txd=2x; player.txd=keep; *=512px`. Patterns are case-insensitive and support `*` and `?`.
 
-**Skip files** leaves matching files untouched (they are still copied to the output). **Skip textures** leaves matching textures untouched inside the files that are processed. Both take comma-separated patterns such as `hud.txd, fonts*.txd` or `*plate*`.
+**Match original sizes** resizes every texture to exactly the size it has in the original game files. Point it at the original models folder or at an `.img` (for example `gta3.img`); files and textures are matched by name, ignoring case. Textures whose original size is larger than the current one are left alone, and textures that are not in the original files use your normal settings (or stay unchanged if you tick the option for that, `--unmatched keep` on the command line).
+
+**Skip files** leaves matching files untouched (they are still copied to the output). **Skip textures** leaves matching textures untouched inside the files that are processed. Both take comma-separated patterns such as `hud.txd, fonts*.txd` or `*plate*`. To protect a texture in one file only, write `file.txd:texture`, for example `vehicle.txd:*plate*`. In the **Textures** view you can also select textures and press **Keep selected unchanged** (tick **This file only** to scope it to the open file); they are added to the Skip textures list for you.
 
 ## Safety and backups
 
@@ -256,7 +264,7 @@ python build_exe.py
 
 `build_exe.py` finds `txd_resizer.py` (or `resizer.py`) next to itself and generates the icon automatically.
 
-**With GitHub Actions:** the workflow in `.github/workflows/build.yml` builds the executable on a Windows runner. Run it from the **Actions** tab, or push a tag such as `v1.3.0` to also publish the file on the Releases page. See `PUBLISHING.md` for details.
+**With GitHub Actions:** the workflow in `.github/workflows/build.yml` builds the executable on a Windows runner. Run it from the **Actions** tab, or push a tag such as `v1.6.0` to also publish the file on the Releases page. See `PUBLISHING.md` for details.
 
 ## Troubleshooting
 
@@ -278,6 +286,14 @@ python build_exe.py
 - Converting 32-bit textures to DXT is not implemented.
 - The GUI is built with tkinter and is tuned for Windows. It is expected to work on Linux and macOS but is less tested there.
 - A rebuilt archive keeps its original size on disk unless `--compact` is used.
+
+## Changelog
+
+- **1.6.0**: Match original sizes (resize to the sizes in the original game files).
+- **1.5.0**: Keep selected textures unchanged from the inspector; `file.txd:texture` skip patterns.
+- **1.4.x**: Scrollable settings panel and compact folder section; progress by data size with elapsed time and a better estimate.
+- **1.3.x**: Stop reacts immediately; Factor mode (any divisor such as 1.5 or 5); report of files and textures that were left unchanged; greyscale 8-bit textures.
+- **1.2.0 and earlier**: layout-preserving `.img` writer, importing into archives, mipmap floor and gamma-correct mips, VER1 archives.
 
 ## Contributing
 
